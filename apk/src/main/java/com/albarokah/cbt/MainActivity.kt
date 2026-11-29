@@ -5,6 +5,10 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
@@ -24,13 +28,22 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
+import kotlin.math.ceil
 
 class MainActivity : AppCompatActivity() {
 
     private val examUrl = "http://192.168.1.2/cbt"
     private lateinit var webView: WebView
+
     private var isVolumeLocked = false
+    private var isExamSessionActive = false
     private var hasLoadError = false
+    private var isPinnedByApp = false
+    private var wasPinnedBeforeDisconnect = false
+    private var isNetworkConnected = true
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,10 +54,17 @@ class MainActivity : AppCompatActivity() {
 
         webView = findViewById(R.id.examWebView)
         setupWebView()
+        registerNetworkMonitor()
         applyImmersiveFullscreen()
-        startExamScreenPinning()
 
-        webView.loadUrl(examUrl)
+        isNetworkConnected = checkCurrentNetworkConnected()
+        if (isNetworkConnected) {
+            startExamScreenPinning()
+            webView.loadUrl(examUrl)
+        } else {
+            releaseExamScreenPinning()
+            showCustomErrorPage()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -78,6 +98,17 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val targetUrl = request?.url?.toString() ?: return false
+
+                // Lepas semat otomatis jika siswa keluar ke halaman hasil ujian atau login
+                if (targetUrl.contains("hasil_ujian.php", ignoreCase = true) ||
+                    targetUrl.contains("login.php", ignoreCase = true)
+                ) {
+                    isExamSessionActive = false
+                    isVolumeLocked = false
+                    wasPinnedBeforeDisconnect = false
+                    releaseExamScreenPinning()
+                }
+
                 hasLoadError = false
                 view?.loadUrl(targetUrl)
                 return true
@@ -88,14 +119,45 @@ class MainActivity : AppCompatActivity() {
                 if (url != null && !url.startsWith("data:")) {
                     hasLoadError = false
                 }
+                if (url != null && (
+                        url.contains("hasil_ujian.php", ignoreCase = true) ||
+                        url.contains("login.php", ignoreCase = true)
+                    )
+                ) {
+                    isExamSessionActive = false
+                    isVolumeLocked = false
+                    wasPinnedBeforeDisconnect = false
+                    releaseExamScreenPinning()
+                }
                 applyImmersiveFullscreen()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 applyImmersiveFullscreen()
+
+                val isErrorPage = url?.startsWith("data:text/html") == true
+                val isExitPage = url != null && (
+                    url.contains("hasil_ujian.php", ignoreCase = true) ||
+                    url.contains("login.php", ignoreCase = true)
+                )
+
+                if (isExitPage) {
+                    isExamSessionActive = false
+                    isVolumeLocked = false
+                    releaseExamScreenPinning()
+                    return
+                }
+
+                if (!isErrorPage && isNetworkConnected) {
+                    if (wasPinnedBeforeDisconnect || isExamSessionActive || !isScreenPinned()) {
+                        startExamScreenPinning()
+                        wasPinnedBeforeDisconnect = false
+                    }
+                }
+
                 if (isVolumeLocked) {
-                    setAlarmMaxVolume()
+                    enforceVolumeCap60()
                 }
             }
 
@@ -105,6 +167,10 @@ class MainActivity : AppCompatActivity() {
                 error: WebResourceError?
             ) {
                 if (request?.isForMainFrame == true) {
+                    if (isScreenPinned()) {
+                        wasPinnedBeforeDisconnect = true
+                    }
+                    releaseExamScreenPinning()
                     showCustomErrorPage()
                 }
             }
@@ -116,6 +182,10 @@ class MainActivity : AppCompatActivity() {
                 description: String?,
                 failingUrl: String?
             ) {
+                if (isScreenPinned()) {
+                    wasPinnedBeforeDisconnect = true
+                }
+                releaseExamScreenPinning()
                 showCustomErrorPage()
             }
 
@@ -125,6 +195,10 @@ class MainActivity : AppCompatActivity() {
                 errorResponse: WebResourceResponse?
             ) {
                 if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 500) {
+                    if (isScreenPinned()) {
+                        wasPinnedBeforeDisconnect = true
+                    }
+                    releaseExamScreenPinning()
                     showCustomErrorPage()
                 }
             }
@@ -135,7 +209,70 @@ class MainActivity : AppCompatActivity() {
                 error: SslError?
             ) {
                 handler?.cancel()
+                if (isScreenPinned()) {
+                    wasPinnedBeforeDisconnect = true
+                }
+                releaseExamScreenPinning()
                 showCustomErrorPage()
+            }
+        }
+    }
+
+    private fun checkCurrentNetworkConnected(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val activeNetwork = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } else {
+            @Suppress("DEPRECATION")
+            val info = cm.activeNetworkInfo
+            info != null && info.isConnected
+        }
+    }
+
+    private fun registerNetworkMonitor() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        connectivityManager = cm
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        isNetworkConnected = true
+                        if (hasLoadError) {
+                            hasLoadError = false
+                            webView.loadUrl(examUrl)
+                        } else if (isExamSessionActive || wasPinnedBeforeDisconnect) {
+                            startExamScreenPinning()
+                            wasPinnedBeforeDisconnect = false
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    runOnUiThread {
+                        val stillConnected = checkCurrentNetworkConnected()
+                        if (!stillConnected) {
+                            isNetworkConnected = false
+                            if (isScreenPinned()) {
+                                wasPinnedBeforeDisconnect = true
+                            }
+                            releaseExamScreenPinning()
+                            showCustomErrorPage()
+                        }
+                    }
+                }
+            }
+            networkCallback = callback
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            try {
+                cm.registerNetworkCallback(request, callback)
+            } catch (_: Exception) {
             }
         }
     }
@@ -143,6 +280,7 @@ class MainActivity : AppCompatActivity() {
     private fun showCustomErrorPage() {
         if (hasLoadError) return
         hasLoadError = true
+        releaseExamScreenPinning()
 
         val errorHtml = """
             <!DOCTYPE html>
@@ -164,7 +302,7 @@ class MainActivity : AppCompatActivity() {
                     .card {
                         width: 100%;
                         max-width: 400px;
-                        background: rgba(24, 28, 42, 0.92);
+                        background: rgba(24, 28, 42, 0.94);
                         border: 1px solid rgba(255, 255, 255, 0.1);
                         border-radius: 22px;
                         padding: 32px 24px;
@@ -223,15 +361,15 @@ class MainActivity : AppCompatActivity() {
             </head>
             <body>
                 <div class="card">
-                    <div class="icon-wrap">⚠️</div>
-                    <h2>Koneksi ke Server Ujian Terputus</h2>
-                    <p>Aplikasi belum dapat terhubung ke sistem ujian. Silakan periksa koneksi jaringan perangkat Anda.</p>
+                    <div class="icon-wrap">📶</div>
+                    <h2>Koneksi ke Jaringan Terputus</h2>
+                    <p>Perangkat terputus dari jaringan akses poin atau server ujian. Semat layar dilepas sementara agar Anda dapat memeriksa koneksi.</p>
                     <div class="tips">
-                        • Pastikan Wi-Fi perangkat sudah aktif dan terhubung ke jaringan ruang ujian.<br>
-                        • Pastikan layanan server ujian dalam keadaan aktif.<br>
-                        • Jika kendala berlanjut, segera hubungi pengawas atau proktor ujian.
+                        • Pastikan Wi-Fi perangkat terhubung kembali ke akses poin ruang ujian.<br>
+                        • Setelah tersambung, halaman ujian akan dimuat dan disematkan otomatis.<br>
+                        • Hubungi pengawas atau proktor ujian jika gangguan berlanjut.
                     </div>
-                    <button class="btn-retry" onclick="AndroidExam.reloadExam()">Muat Ulang Halaman Ujian</button>
+                    <button class="btn-retry" onclick="AndroidExam.reloadExam()">Sambungkan &amp; Muat Ulang</button>
                 </div>
             </body>
             </html>
@@ -262,29 +400,70 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startExamScreenPinning() {
-        try {
+    private fun isScreenPinned(): Boolean {
+        return try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                if (am.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE) {
-                    startLockTask()
-                }
+                am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
             } else {
                 @Suppress("DEPRECATION")
-                if (!am.isInLockTaskMode) {
-                    startLockTask()
-                }
+                am.isInLockTaskMode
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startExamScreenPinning() {
+        if (!isNetworkConnected || hasLoadError) return
+        try {
+            if (!isScreenPinned()) {
+                startLockTask()
+            }
+            isPinnedByApp = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseExamScreenPinning() {
+        isPinnedByApp = false
+        try {
+            if (isScreenPinned()) {
+                stopLockTask()
             }
         } catch (_: Exception) {
         }
     }
 
-    fun setAlarmMaxVolume() {
+    fun getMaxAllowedVolume60(): Int {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        return ceil(maxMusic * 0.60).toInt().coerceIn(1, maxMusic)
+    }
+
+    fun enforceVolumeCap60() {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+            val cap60 = getMaxAllowedVolume60()
+            val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (currentVol != cap60) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, cap60, 0)
+            }
         } catch (_: Exception) {
+        }
+    }
+
+    private fun triggerUnpinViolationIfNeeded() {
+        if (!isExamSessionActive || !isNetworkConnected || hasLoadError) return
+        if (!isScreenPinned()) {
+            webView.evaluateJavascript(
+                """
+                if (typeof isExamModeActive !== 'undefined' && isExamModeActive && typeof playAlarm === 'function') {
+                    playAlarm('unpin_attempt');
+                }
+                """.trimIndent(),
+                null
+            )
         }
     }
 
@@ -292,8 +471,18 @@ class MainActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyImmersiveFullscreen()
+            isNetworkConnected = checkCurrentNetworkConnected()
+            if (isExamSessionActive && isNetworkConnected && !hasLoadError) {
+                if (!isScreenPinned()) {
+                    startExamScreenPinning()
+                }
+            }
             if (isVolumeLocked) {
-                setAlarmMaxVolume()
+                enforceVolumeCap60()
+            }
+        } else {
+            if (isExamSessionActive && isNetworkConnected && !hasLoadError) {
+                triggerUnpinViolationIfNeeded()
             }
         }
     }
@@ -303,14 +492,35 @@ class MainActivity : AppCompatActivity() {
         applyImmersiveFullscreen()
         webView.onResume()
         webView.resumeTimers()
+
+        isNetworkConnected = checkCurrentNetworkConnected()
+        if (isNetworkConnected) {
+            if (hasLoadError) {
+                hasLoadError = false
+                webView.loadUrl(examUrl)
+            } else if (isExamSessionActive || wasPinnedBeforeDisconnect) {
+                startExamScreenPinning()
+                wasPinnedBeforeDisconnect = false
+            }
+        } else {
+            if (isScreenPinned()) {
+                wasPinnedBeforeDisconnect = true
+            }
+            releaseExamScreenPinning()
+            showCustomErrorPage()
+        }
+
         if (isVolumeLocked) {
-            setAlarmMaxVolume()
+            enforceVolumeCap60()
         }
     }
 
     override fun onPause() {
         super.onPause()
         webView.onPause()
+        if (isExamSessionActive && isNetworkConnected && !hasLoadError) {
+            triggerUnpinViolationIfNeeded()
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -321,33 +531,59 @@ class MainActivity : AppCompatActivity() {
             )
             return true
         }
-        if (isVolumeLocked && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE)) {
-            setAlarmMaxVolume()
+        if (isVolumeLocked && (
+                keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+            )
+        ) {
+            enforceVolumeCap60()
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (isVolumeLocked && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE)) {
-            setAlarmMaxVolume()
+        if (isVolumeLocked && (
+                keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+            )
+        ) {
+            enforceVolumeCap60()
             return true
         }
         return super.onKeyUp(keyCode, event)
     }
 
     override fun onDestroy() {
+        try {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {
+        }
         webView.destroy()
         super.onDestroy()
     }
 
     private inner class AndroidExamBridge(private val activity: MainActivity) {
         @JavascriptInterface
+        fun setExamActive(active: Boolean) {
+            activity.runOnUiThread {
+                activity.isExamSessionActive = active
+                if (active && activity.isNetworkConnected && !activity.hasLoadError) {
+                    activity.startExamScreenPinning()
+                } else if (!active) {
+                    activity.releaseExamScreenPinning()
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun lockVolume(locked: Boolean) {
             activity.runOnUiThread {
                 activity.isVolumeLocked = locked
                 if (locked) {
-                    activity.setAlarmMaxVolume()
+                    activity.enforceVolumeCap60()
                 }
             }
         }
@@ -355,16 +591,44 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestPinning() {
             activity.runOnUiThread {
-                activity.startExamScreenPinning()
-                activity.applyImmersiveFullscreen()
+                activity.isExamSessionActive = true
+                if (activity.isNetworkConnected && !activity.hasLoadError) {
+                    activity.startExamScreenPinning()
+                    activity.applyImmersiveFullscreen()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun releasePinning() {
+            activity.runOnUiThread {
+                activity.isExamSessionActive = false
+                activity.isVolumeLocked = false
+                activity.releaseExamScreenPinning()
             }
         }
 
         @JavascriptInterface
         fun reloadExam() {
             activity.runOnUiThread {
+                activity.isNetworkConnected = activity.checkCurrentNetworkConnected()
+                if (!activity.isNetworkConnected) {
+                    activity.hasLoadError = false
+                    activity.showCustomErrorPage()
+                    return@runOnUiThread
+                }
                 activity.hasLoadError = false
+                activity.webView.clearCache(true)
                 activity.webView.loadUrl(activity.examUrl)
+            }
+        }
+
+        @JavascriptInterface
+        fun hardRefresh() {
+            activity.runOnUiThread {
+                activity.hasLoadError = false
+                activity.webView.clearCache(true)
+                activity.webView.reload()
             }
         }
     }
