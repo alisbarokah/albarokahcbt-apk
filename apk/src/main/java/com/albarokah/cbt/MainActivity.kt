@@ -25,7 +25,7 @@ import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
 
-    private val examUrl = "http://192.168.0.212/cbt"
+    private val examUrl = "http://192.168.1.2/cbt"
     private lateinit var webView: WebView
     private var isVolumeLocked = false
 
