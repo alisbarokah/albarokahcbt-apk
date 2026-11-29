@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "AlBarokahCBT"
-include(":app")
+include(":apk")
